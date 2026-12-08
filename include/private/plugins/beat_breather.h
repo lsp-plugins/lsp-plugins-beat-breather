@@ -237,6 +237,7 @@ namespace lsp
                 void                mix_bands(size_t samples);
                 void                post_process_block(size_t samples);
                 void                update_pointers(size_t samples);
+                void                update_transfer(size_t samples);
                 void                output_meters();
                 void                do_destroy();
 
