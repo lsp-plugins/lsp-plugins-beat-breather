@@ -907,6 +907,51 @@ namespace lsp
             b->fInLevel             = lsp_max(dsp::abs_max(&b->vInData[sample], count), b->fInLevel);
         }
 
+        void beat_breather::update_transfer(size_t samples)
+        {
+            // Update transfer function, limit the number of updates to the refresh rate
+            sCounter.submit(samples);
+            lsp_finally { sCounter.commit(); };
+            if (!sCounter.fired())
+                return;
+
+            // Check that UI is active or inline display extension is provided
+            if (!ui_active() && !pWrapper->has_inline_display())
+                return;
+
+            float *vbufs[meta::beat_breather::BANDS_MAX];
+            float vgains[meta::beat_breather::BANDS_MAX];
+            size_t mixed;
+
+            for (size_t i=0; i<nChannels; ++i)
+            {
+                channel_t * const c     = &vChannels[i];
+
+                for (size_t offset=0; offset<meta::beat_breather::FFT_MESH_POINTS; )
+                {
+                    const size_t samples    = lsp_min(meta::beat_breather::FFT_MESH_POINTS - offset, BUFFER_SIZE);
+
+                    // Perform mix of band transfer characteristics
+                    mixed        = 0;
+                    for (size_t j=0; j<meta::beat_breather::BANDS_MAX; ++j)
+                    {
+                        band_t * const b        = &c->vBands[j];
+                        if ((b->nMode != BAND_OFF) && (b->nMode != BAND_MUTE))
+                        {
+                            vbufs[mixed]    = &vChannels[0].vBands[j].vFreqChart[offset];
+                            vgains[mixed]   = b->fReduction;
+                            ++mixed;
+                        }
+                    }
+
+                    // Compute the final mix
+                    dsp::mix_copyn(&c->vFreqChart[offset], vbufs, vgains, mixed, samples);
+
+                    offset         += samples;
+                }
+            }
+        }
+
         void beat_breather::process(size_t samples)
         {
             bind_inputs();
@@ -935,20 +980,16 @@ namespace lsp
                 offset             += to_do;
             }
 
-            sCounter.submit(samples);
-
+            update_transfer(samples);
             output_meters();
-
-            if ((pWrapper != NULL) && (sCounter.fired()))
-                pWrapper->query_display_draw();
-            sCounter.commit();
         }
+
 
         void beat_breather::bind_inputs()
         {
             for (size_t i=0; i<nChannels; ++i)
             {
-                channel_t *c        = &vChannels[i];
+                channel_t * const c = &vChannels[i];
                 c->vIn              = c->pIn->buffer<float>();
                 c->vOut             = c->pOut->buffer<float>();
 
@@ -1132,7 +1173,7 @@ namespace lsp
             // Mix bands depending on the band listen mode
             for (size_t i=0; i<nChannels; ++i)
             {
-                channel_t *c        = &vChannels[i];
+                channel_t * const c     = &vChannels[i];
 
                 // Compute the averaging value for all peak-detected and peak-filtered tracks
                 // Because peak-detected tracks have constant bias, they should be mixed in different way
@@ -1153,42 +1194,64 @@ namespace lsp
 
                 // Mix the tracks
                 size_t mixed        = 0;
+                float *vbufs[meta::beat_breather::BANDS_MAX];
+                float vgains[meta::beat_breather::BANDS_MAX];
+
                 for (size_t j=0; j<meta::beat_breather::BANDS_MAX; ++j)
                 {
-                    band_t *b           = &c->vBands[j];
+                    band_t * const b        = &c->vBands[j];
                     switch (b->nMode)
                     {
                         case BAND_BF:
                             b->fOutLevel            = lsp_max(dsp::abs_max(b->vInData, samples) * b->fGain, b->fOutLevel);
                             b->fReduction           = b->fGain;
-                            if (mixed++)
-                                dsp::fmadd_k3(c->vOutData, b->vInData, b->fGain, samples);
-                            else
-                                dsp::mul_k3(c->vOutData, b->vInData, b->fGain, samples);
+                            vbufs[mixed]            = b->vInData;
+                            vgains[mixed]           = b->fGain;
+                            ++mixed;
+
+//                            if (mixed++)
+//                                dsp::fmadd_k3(c->vOutData, b->vInData, b->fGain, samples);
+//                            else
+//                                dsp::mul_k3(c->vOutData, b->vInData, b->fGain, samples);
                             break;
                         case BAND_PD:
                             b->fOutLevel            = lsp_max(dsp::abs_max(b->vPdData, samples) * b->fGain * pd_makeup, b->fOutLevel);
                             b->fReduction           = b->fPdLevel * b->fGain;
-                            if (mixed++)
-                                dsp::fmadd_k3(c->vOutData, b->vPdData, b->fGain * pd_makeup, samples);
-                            else
-                                dsp::mul_k3(c->vOutData, b->vPdData, b->fGain * pd_makeup, samples);
+
+                            vbufs[mixed]            = b->vPdData;
+                            vgains[mixed]           = b->fGain * pd_makeup;
+                            ++mixed;
+
+//                            if (mixed++)
+//                                dsp::fmadd_k3(c->vOutData, b->vPdData, b->fGain * pd_makeup, samples);
+//                            else
+//                                dsp::mul_k3(c->vOutData, b->vPdData, b->fGain * pd_makeup, samples);
                             break;
                         case BAND_PF:
                             b->fOutLevel            = lsp_max(dsp::abs_max(b->vPfData, samples) * b->fGain * pd_makeup, b->fOutLevel);
                             b->fReduction           = b->fPfReduction * b->fGain;
-                            if (mixed++)
-                                dsp::fmadd_k3(c->vOutData, b->vPfData, b->fGain * pd_makeup, samples);
-                            else
-                                dsp::mul_k3(c->vOutData, b->vPfData, b->fGain * pd_makeup, samples);
+
+                            vbufs[mixed]            = b->vPfData;
+                            vgains[mixed]           = b->fGain * pd_makeup;
+                            ++mixed;
+
+//                            if (mixed++)
+//                                dsp::fmadd_k3(c->vOutData, b->vPfData, b->fGain * pd_makeup, samples);
+//                            else
+//                                dsp::mul_k3(c->vOutData, b->vPfData, b->fGain * pd_makeup, samples);
                             break;
                         case BAND_BP:
                             b->fOutLevel            = lsp_max(dsp::abs_max(b->vBpData, samples) * b->fGain, b->fOutLevel);
                             b->fReduction           = b->fBpReduction * b->fGain;
-                            if (mixed++)
-                                dsp::fmadd_k3(c->vOutData, b->vBpData, b->fGain, samples);
-                            else
-                                dsp::mul_k3(c->vOutData, b->vBpData, b->fGain, samples);
+
+                            vbufs[mixed]            = b->vBpData;
+                            vgains[mixed]           = b->fGain;
+                            ++mixed;
+
+//                            if (mixed++)
+//                                dsp::fmadd_k3(c->vOutData, b->vBpData, b->fGain, samples);
+//                            else
+//                                dsp::mul_k3(c->vOutData, b->vBpData, b->fGain, samples);
                             break;
 
                         case BAND_MUTE:
@@ -1198,9 +1261,12 @@ namespace lsp
                     }
                 }
 
-                // Clear audio output if there is no one band active
-                if (!mixed)
-                    dsp::fill_zero(c->vOutData, samples);
+                // Mix buffers together
+                dsp::mix_copyn(c->vOutData, vbufs, vgains, mixed, samples);
+
+//                // Clear audio output if there is no one band active
+//                if (!mixed)
+//                    dsp::fill_zero(c->vOutData, samples);
             }
         }
 
@@ -1209,7 +1275,7 @@ namespace lsp
             // Apply delay compensation to input data and measure level
             for (size_t i=0; i<nChannels; ++i)
             {
-                channel_t *c        = &vChannels[i];
+                channel_t * const c = &vChannels[i];
 
                 // Delay the channel's input data
                 c->sDelay.process(c->vInData, c->vInData, samples);
@@ -1254,46 +1320,7 @@ namespace lsp
             plug::mesh_t *mesh;
             for (size_t i=0; i<nChannels; ++i)
             {
-                channel_t *c        = &vChannels[i];
-
-                // Compute transfer curve
-                if (sCounter.fired())
-                {
-                    for (size_t offset=0; offset<meta::beat_breather::FFT_MESH_POINTS; )
-                    {
-                        size_t samples      = lsp_min(meta::beat_breather::FFT_MESH_POINTS - offset, BUFFER_SIZE);
-
-                        // Perform mix of band transfer characteristics
-                        size_t mixed        = 0;
-                        for (size_t j=0; j<meta::beat_breather::BANDS_MAX; ++j)
-                        {
-                            band_t *b       = &c->vBands[j];
-                            if ((b->nMode != BAND_OFF) && (b->nMode != BAND_MUTE))
-                            {
-                                if (mixed++)
-                                    dsp::fmadd_k3(
-                                        vBuffer,
-                                        &vChannels[0].vBands[j].vFreqChart[offset],
-                                        b->fReduction,
-                                        samples);
-                                else
-                                    dsp::mul_k3(
-                                        vBuffer,
-                                        &vChannels[0].vBands[j].vFreqChart[offset],
-                                        b->fReduction,
-                                        samples);
-                            }
-                        }
-
-                        // Fill the output frequency chart
-                        if (mixed)
-                            dsp::copy(&c->vFreqChart[offset], vBuffer, samples);
-                        else
-                            dsp::fill_zero(&c->vFreqChart[offset], samples);
-
-                        offset         += samples;
-                    }
-                }
+                channel_t * const c     = &vChannels[i];
 
                 // Output input and output level meters
                 c->pInLevel->set_value(c->fInLevel);
@@ -1311,7 +1338,7 @@ namespace lsp
                 // Sync filter characteristics for each band
                 for (size_t j=0; j<meta::beat_breather::BANDS_MAX; ++j)
                 {
-                    band_t *b       = &c->vBands[j];
+                    band_t * const b    = &c->vBands[j];
 
                     // Output meters
                     b->pInLevel->set_value(b->fInLevel);
@@ -1414,6 +1441,7 @@ namespace lsp
         void beat_breather::ui_activated()
         {
             sAnalyzer.set_activity(true);
+            sCounter.fire();
 
             // Determine number of channels
             for (size_t i=0; i<nChannels; ++i)
